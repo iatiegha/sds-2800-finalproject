@@ -1,0 +1,1223 @@
+---
+title: "Analysis of OFC Neural Activity Through a Rat Odor Discrimination Task"
+format: pdf
+editor: source
+---
+
+# Data Cleaning
+
+## Data and Environment Set-up
+
+The following code loads necessary packages and the data into your R-Studio. Please install necessary packages and change file paths based on your current device set-up.
+
+```{r message=FALSE}
+
+# Load Libraries 
+library(R.matlab)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(patchwork)
+
+# Set Default Plotting Theme
+theme_set(theme_minimal())
+
+# Define Experimental Condition Colors For Plotting
+condition_colors <- c(
+  "1_1" = "orange",
+  "1_2" = "steelblue",
+  "2_1" = "seagreen",
+  "2_2" = "mediumpurple"
+)
+
+```
+
+```{r eval = FALSE}
+
+# Load The Data Conversion Function 
+source("data/convert_ofc.R")
+
+# Convert Original Dataset to R Raster Format
+convert_ofc("data/data.tar")
+
+```
+
+## Data Loading, Cleaning, and Formatting
+
+The following code identifies all odor-aligned neural recordings within the converted dataset.
+
+```{r}
+
+# Specify Directory Containing Converted Raster Data
+data_path <- "ofc_raster_r"
+
+# Identify All Odor-Aligned Neural Recording Files
+odor_files <- list.files(
+  data_path,
+  pattern = "_odor\\.rda$",
+  recursive = TRUE,
+  full.names = TRUE
+)
+
+# Confirm Neural Recording Files Were Found
+stopifnot(length(odor_files) > 0)
+
+# Convert Relative File Paths To Absolute File Paths
+odor_files <- normalizePath(odor_files, mustWork = TRUE)
+
+# Display Number Of Neural Recording Files
+length(odor_files)
+
+```
+
+The following code utilizes a formatting function to format site and trial labels and combine the individual neural recordings into a single data frame.
+
+```{r}
+
+format_neuron <- function(file_path) {
+
+  load(file_path)
+
+  # Format Site Information
+  site_info <- as.data.frame(raster_site_info)
+  site_info <- site_info[rep(1, nrow(raster_data)), ]
+  rownames(site_info) <- NULL
+  colnames(site_info) <- paste0("site_info.", names(raster_site_info))
+
+  # Format Trial Labels
+  labels <- as.data.frame(raster_labels)
+  colnames(labels) <- paste0("labels.", names(raster_labels))
+
+  # Combine Both Components
+  raster_data <- cbind(
+    site_info,
+    labels,
+    as.data.frame(raster_data)
+  )
+
+  return(raster_data)
+}
+
+# Initialize List To Store Formatted Data
+raster_list <- vector("list", length(odor_files))
+
+# Format Each Recording And Store In List
+for (i in seq_along(odor_files)) {
+  raster_list[[i]] <- format_neuron(odor_files[i])
+}
+
+# Combine All Formatted Data
+ofc_data <- do.call(rbind, raster_list)
+
+```
+
+The following code filters for trials with valid odor-choice conditions and verifies that trial correctness can be accurately determined from those conditions.
+
+```{r}
+
+
+# Retain Trials With Valid Odor Categories And Behavioral Choices
+
+ofc_clean <- ofc_data |>
+  filter(labels.OdorCategory %in% c(1, 2),
+    labels.choice %in% c(1, 2))
+
+# Retain Trials With Valid Correctness Labels
+valid_trials <- ofc_clean |>
+  filter(labels.Correct %in% c(0, 1))
+
+# Predict Correctness Based On Odor Category and Choice
+valid_trials$predicted_correct <- as.numeric(
+  valid_trials$labels.OdorCategory == valid_trials$labels.choice)
+
+# Compare Predicted And Recorded Correctness
+table(Predicted = valid_trials$predicted_correct,
+  Actual = valid_trials$labels.Correct)
+
+# Calculate Proportion Of Matching Correctness Labels
+mean(valid_trials$predicted_correct == valid_trials$labels.Correct)
+
+
+```
+
+The following code creates unique neuron identifiers and  defines the 4 experimental conditions based on combinations of odor category and behavioral choice. Additionally, trial counts are calculated for each neuron across the 4 conditions. Only neurons with at least 5 trials in each condition are retained.
+
+```{r}
+
+# Create Neuron and Condition Identifiers
+ofc_clean <- ofc_clean |>
+  mutate(neuron_id = paste(site_info.rat, site_info.session, site_info.unit, sep = "_"),
+         condition = paste(labels.OdorCategory, labels.choice, sep = "_"))
+
+# Count Trials Per Neuron Across Conditions
+trial_counts <- table(ofc_clean$neuron_id,
+  ofc_clean$condition)
+
+# Determine Minimum Trial Count Across Conditions For Each Neuron
+min_trials <- apply(trial_counts, 1, min)
+
+
+# Identify and Retain Neurons With At Least 5 Trials Per Condition
+eligible_neurons <- names(min_trials[min_trials >= 5])
+
+ofc_filtered <- ofc_clean |>
+  filter(neuron_id %in% eligible_neurons)
+
+# Summarize Cleaned Data
+ofc_filtered |>
+  summarize(
+    n_neurons = n_distinct(neuron_id),
+    n_animals = n_distinct(site_info.rat),
+    n_sessions = n_distinct(
+      site_info.rat, site_info.session),
+    n_trial_observations = n())
+
+```
+
+## Data Preparation
+
+The following code bins the neural activity in 100ms bins with a 10ms sampling interval. Condition averaged firing rates are then found, and the data is reshaped in a population activity matrix so PCA can be performed.
+
+```{r}
+
+# Identify Columns Containing Neural Activity
+time_cols <- colnames(ofc_filtered)[
+  grepl("^-?[0-9]+$", colnames(ofc_filtered))
+]
+
+# Define Bin Width And Sampling Interval
+bin_width <- 100
+sampling_interval <- 10
+
+# Define Starting Point Of Time Bin
+bin_starts <- seq(
+  from = min(as.numeric(time_cols)),
+  to = max(as.numeric(time_cols)) - bin_width + 1,
+  by = sampling_interval
+)
+
+# Calculate Average Neural Activity Within Time Bin
+binned_activity <- sapply(bin_starts, function(start) {
+
+  bin_cols <- as.character(start:(start + bin_width - 1))
+
+  rowMeans(ofc_filtered[, bin_cols])
+})
+
+# Calculate Center of Time Bin
+bin_centers <- bin_starts + bin_width / 2
+
+colnames(binned_activity) <- as.character(bin_centers)
+
+# Combine Binned Activity With Neuron And Condition Identifiers
+binned_data <- cbind(
+  ofc_filtered |> select(neuron_id, condition),
+  as.data.frame(binned_activity))
+
+# Calculate Average Firing Rates Per Neuron And Condition
+mean_binned_data <- binned_data |>
+  group_by(neuron_id, condition) |>
+  summarize(across(all_of(as.character(bin_centers)),
+  function(x) mean(x) * 1000),
+    .groups = "drop")
+
+# Reshape Data Into Long Format
+long_binned_data <- mean_binned_data |>
+  pivot_longer(
+    cols = all_of(as.character(bin_centers)),
+    names_to = "time_center",
+    values_to = "firing_rate") |>
+  mutate(time_center = as.numeric(time_center))
+
+# Reshape Data Into Population Activity Matrix for PCA
+pca_data <- long_binned_data |>
+  pivot_wider(
+    names_from = neuron_id,
+    values_from = firing_rate)
+
+```
+
+# Principal Components Analysis (PCA)
+
+## Neural Correlations
+
+The following code calculates pairwise correlations between neurons based on their condition-averaged firing rates. It then visualizes the distribution of these correlations before and after removing self-correlations.
+
+```{r warning = FALSE}
+
+# Extract Neural Firing Rate Data
+spiking_data <- pca_data |>
+  select(-condition, -time_center)
+
+# Calculate Pairwise Neural Correlations
+all_correlations <- cor(spiking_data)
+
+# Reshape Correlation Matrix Into Long Format
+long_cor_data <- as.data.frame(all_correlations) |>
+  tibble::rownames_to_column() |>
+  pivot_longer(
+    cols = -rowname,
+    names_to = "colname",
+    values_to = "correlation")
+
+
+# Visualize Neural Correlations Distributions and Matrix
+plot1a <- ggplot(long_cor_data, aes(x = correlation)) +
+  geom_histogram(binwidth = 0.05, boundary = 0, fill = "steelblue") +
+  labs(title = "Correlation Distributions",
+    x = "Correlation Values",
+    y = "Count")
+
+plot1b <- ggplot(long_cor_data, aes(x = rowname, y = colname, fill = correlation)) +
+  geom_raster() +
+  scale_fill_viridis_c() +
+  theme(axis.text = element_blank(), axis.ticks = element_blank()) +
+  labs(title = "Correlation Matrix",
+    x = "Neuron A",
+    y = "Neuron B",
+    fill = "Correlation")
+
+# Combined Plot 1
+(plot1a  | plot1b) +
+  plot_annotation(title = "OFC Neural Correlations",
+    subtitle = "With Self-Correlations")
+
+# Remove Self-Correlations
+long_cor_data2 <- long_cor_data |>
+  mutate(correlation = if_else(rowname == colname, NA, correlation))
+
+# Visualize Neural Correlations Distributions and Matrix Without Self-Correlations                       
+plot2a <- ggplot(long_cor_data2, aes(x = correlation)) +
+  geom_histogram(binwidth = 0.05, boundary = 0, fill = "steelblue") +
+  labs(title = "Correlation Distribution",
+    x = "Correlation Values",
+    y = "Count")
+
+plot2b <- ggplot(long_cor_data2, aes(x = rowname, y = colname, fill = correlation)) +
+  geom_raster() +
+  scale_fill_viridis_c() +
+  theme(axis.text = element_blank(), axis.ticks = element_blank())+
+  labs(title = "Correlation Matrix",
+    x = "Neuron A",
+    y = "Neuron B",
+    fill = "Correlation")
+
+# Combined Plot 2
+(plot2a  | plot2b) +
+  plot_annotation(title = "OFC Neural Correlations",
+    subtitle = "Excluding Self-Correlations")
+```
+
+## PCA And Explained Variance
+
+In the following section, we perform PCA and visualize the cumulative proportion of variance explained. We then use this to find the number of principal components required to explain at least 50% of the total variance.
+
+```{r}
+
+# Remove Neurons With Zero Variance AS PCA Unable To Scale To Unit Variance
+neuron_sd <- sapply(spiking_data, sd)
+spiking_data <- spiking_data[, neuron_sd > 0]
+
+# Perform PCA On Standardized Neural Firing Rates
+prin_comp <- prcomp(spiking_data, scale = TRUE)
+
+# Calculate Proportion Of Variance Explained By Each Principal Component
+proportion_variance_explained <- prin_comp$sdev^2 / sum(prin_comp$sdev^2)
+
+# Calculate Number of Components Required to Explain at Least 50% of Variance
+which(cumsum(proportion_variance_explained) >= 0.5)[1]
+
+# Create Data Frame of Cumulative Variance Explained
+variance_data <- data.frame(
+  PC = seq_along(proportion_variance_explained),
+  cumulative_variance = cumsum(proportion_variance_explained)
+)
+
+# Visualize Cumulative Proportion of Variance Explained
+ggplot(variance_data, aes(x = PC, y = cumulative_variance)) +
+  geom_line(color = "steelblue", linewidth = 1) +
+  geom_point(color = "steelblue", size = 0.5) +
+  labs(
+    title = "Cumulative Variance Explained",
+    x = "PC Number",
+    y = "Cumulative Proportion of Variance Explained")
+
+```
+
+## Population Activity Trajectories
+
+The following code projects neural population activity onto the principal components and visualizes how population activity evolves through PCA space over time for each odor-choice condition.
+
+```{r}
+
+# Project Neural Population Activity Onto PCs Adding Condition and Binning Information
+projected_data_df <- as.data.frame(predict(prin_comp)) |>
+  mutate(labels = pca_data$condition,
+    time = pca_data$time_center)
+
+
+# Plot Population Activity Trajectories Along 1st and 2nd PC For Each Condition
+pa1 <- ggplot(projected_data_df,
+       aes(x = PC1, y = PC2,
+           color = labels, group = labels)) +
+  geom_path() +
+  geom_point() +
+  scale_color_manual(values = condition_colors) +
+  labs(title = "PC1 Vs. PC2",
+    x = "PC1",
+    y = "PC2",
+    color = "Odor-Choice Condition")
+
+# Plot Population Activity Trajectories Along 3rd and 4th PC For Each Condition
+pa2 <- ggplot(projected_data_df,
+       aes(x = PC3, y = PC4,
+           color = labels, group = labels)) +
+  geom_path() +
+  geom_point() +
+  scale_color_manual(values = condition_colors) +
+  labs(title = "PC3 Vs. PC4",
+    x = "PC3",
+    y = "PC4",
+   color = "Odor-Choice Condition")
+
+(pa1 | pa2) +
+  plot_annotation(title = "OFC Population Activity Trajectories") +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+```
+
+## PC Activity Over Time
+
+The following code plots activity for selected principal components over time.
+
+```{r}
+
+# Plot 1st PC Scores Over Time For Each Condition
+pc1 <- ggplot(projected_data_df,
+       aes(x = time, y = PC1, color = labels)) +
+  geom_line() +
+  geom_vline(xintercept = 0, linetype = "dashed")  +
+  scale_color_manual(values = condition_colors) +
+  labs(title = "PC1",
+    x = "Time Relative to Odor Onset (ms)",
+    y = "PC1",
+    color = "Odor-Choice Condition") 
+
+# Plot 2nd PC Scores Over Time For Each Condition
+pc2 <- ggplot(projected_data_df,
+       aes(x = time, y = PC2, color = labels)) +
+  geom_line() +
+  geom_vline(xintercept = 0, linetype = "dashed")  +
+  scale_color_manual(values = condition_colors) +
+  labs(title = "PC2",
+    x = "Time Relative to Odor Onset (ms)",
+    y = "PC2",
+    color = "Odor-Choice Condition") 
+
+# Plot 3rd PC Scores Over Time For Each Condition
+pc3 <- ggplot(projected_data_df,
+       aes(x = time, y = PC3, color = labels)) +
+  geom_line() +
+  geom_vline(xintercept = 0, linetype = "dashed")  +
+  scale_color_manual(values = condition_colors) +
+  labs(title = "PC3",
+    x = "Time Relative to Odor Onset (ms)",
+    y = "PC3",
+    color = "Odor-Choice Condition") 
+
+
+# Plot 4th PC Scores Over Time For Each Condition
+pc4 <- ggplot(projected_data_df,
+       aes(x = time, y = PC4, color = labels)) +
+  geom_line() +
+  geom_vline(xintercept = 0, linetype = "dashed")  +
+  scale_color_manual(values = condition_colors) +
+  labs(title = "PC4",
+    x = "Time Relative to Odor Onset (ms)",
+    y = "PC4",
+    color = "Odor-Choice Condition") 
+
+# Combined Plot
+((pc1 | pc2) / (pc3 | pc4)) +
+  plot_annotation(title = "Principal Component Activity Over Time") +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+```
+
+# Neural Encoding Using Poisson Generalized Linear Modeling
+
+## Single-Neuron Activity
+
+The following code analyzes firing rate over time for a selected example neuron across the 4 experimental conditions.
+
+```{r}
+
+# Select Example Neuron For Encoding Analysis
+encoding_neuron <- binned_data |>
+  filter(neuron_id == "N1_040624_Sc1_1")
+
+# Plot Firing Rate Of Selected Neuron Over Time
+long_binned_data |>
+  filter(neuron_id == "N1_040624_Sc1_1") |>
+  ggplot(aes(x = time_center,
+             y = firing_rate,
+             color = condition)) +
+  geom_line() +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  scale_color_manual(values = condition_colors)+
+  labs(
+    title = "Neural Activity Across Experimental Conditions",
+    subtitle = "Neuron: N1_040624_Sc1_1",
+    x = "Time Relative to Odor Onset (ms)",
+    y = "Firing Rate (Hz)",
+    color = "Odor-Choice Condition")
+```
+
+## Generalized Linear Model Construction
+
+The following code constructs 3 Poisson GLM models to predict spike count with each next model adding in an additional predictor.
+
+```{r}
+
+# Binned Neural Activity At 1500 ms To Spike Counts
+encoding_test <- encoding_neuron |>
+  mutate(spike_count = round(`1500` * bin_width))
+
+# Extract Odor Choice And Outcome From Condition Labels
+encoding_test <- encoding_test |>
+  mutate(odor = factor(substr(condition, 1, 1)),
+    choice = factor(substr(condition, 3, 3)),
+    outcome = factor(if_else(odor == choice,
+                             "correct", "incorrect")))
+# Model 1: Odor 
+glm_model1 <- glm(spike_count ~ odor,
+                  family = poisson(link = "log"),
+                  data = encoding_test)
+summary(glm_model1)
+
+# Model 2: Odor + Choice
+glm_model2 <- glm(spike_count ~ odor + choice,
+                  family = poisson(link = "log"),
+                  data = encoding_test)
+summary(glm_model2)
+
+# Model 3: Odor + Choice + Outcome
+glm_model3 <- glm(spike_count ~ odor + choice + outcome,
+                  family = poisson(link = "log"),
+                  data = encoding_test)
+summary(glm_model3)
+
+```
+
+## Model Evaluation
+
+The following code evaluates each of the 3 GLM models using a variety of statistical techniques and plotting methods.
+
+```{r}
+
+# AIC Value Comparison
+AIC(glm_model1)
+AIC(glm_model2)
+AIC(glm_model3)
+
+# Chi-Square Test For Nested Models
+anova(glm_model1, glm_model2, test = "Chi")
+anova(glm_model2, glm_model3, test = "Chi")
+
+# Confidence Intervals For Model Parameters
+confint(glm_model3)
+exp(confint(glm_model3))
+
+# Dispersion Assumption Check
+dispersion <- sum(residuals(glm_model3, type = "pearson")^2) /
+  df.residual(glm_model3)
+dispersion
+
+# Plot Observed Vs. Predicted Firing Rates for Model 1
+observed_df <- encoding_test |>
+  group_by(condition, odor, choice, outcome) |>
+  summarize(
+    firing_rate = mean(spike_count) * 1000 / bin_width,
+    .groups = "drop")
+
+observed_df_model1 <- observed_df
+
+observed_df_model1$predicted_firing_rate <- 
+  predict(glm_model1, newdata = observed_df, type = "response") *
+  1000 / bin_width
+
+p1 <- ggplot(observed_df_model1,
+             aes(x = condition, y = firing_rate)) +
+  geom_col(aes(fill = condition), alpha = 0.8) +
+  geom_line(aes(y = predicted_firing_rate, group = 1),
+            color = "black", linewidth = 1,
+            linetype = "dashed") +
+  geom_point(aes(y = predicted_firing_rate),
+             color = "black", size = 2) +
+  scale_fill_manual(values = condition_colors) +
+  labs(
+    title = "Model 1: Odor",
+    x = "Odor-Choice Condition",
+    y = "Firing Rate (Hz)") 
+
+# Plot Observed Vs. Predicted Firing Rates for Model 2
+observed_df_model2 <- observed_df
+
+observed_df_model2$predicted_firing_rate <- 
+  predict(glm_model2, newdata = observed_df, type = "response") *
+  1000 / bin_width
+
+p2 <- ggplot(observed_df_model2,
+             aes(x = condition, y = firing_rate)) +
+  geom_col(aes(fill = condition), alpha = 0.8) +
+  geom_line(aes(y = predicted_firing_rate, group = 1),
+            color = "black", linewidth = 1,
+            linetype = "dashed") +
+  geom_point(aes(y = predicted_firing_rate),
+             color = "black", size = 2) +
+  scale_fill_manual(values = condition_colors) +
+  labs(
+    title = "Model 2: Odor + Choice",
+    x = "Odor-Choice Condition",
+    y = "Firing Rate (Hz)") 
+
+# Plot Observed Vs. Predicted Firing Rates for Model 3
+observed_df_model3 <- observed_df
+
+observed_df_model3$predicted_firing_rate <- 
+  predict(glm_model3, newdata = observed_df, type = "response") *
+  1000 / bin_width
+
+p3 <- ggplot(observed_df_model3,
+             aes(x = condition, y = firing_rate)) +
+  geom_col(aes(fill = condition), alpha = 0.8) +
+  geom_line(aes(y = predicted_firing_rate, group = 1),
+            color = "black", linewidth = 1,
+            linetype = "dashed") +
+  geom_point(aes(y = predicted_firing_rate),
+             color = "black", size = 2) +
+  scale_fill_manual(values = condition_colors) +
+  labs(
+    title = "Model 3: Full Model",
+    x = "Odor-Choice Condition",
+    y = "Firing Rate (Hz)") 
+
+
+# Combined Plot
+(p1 | p2 | p3) +
+  plot_annotation(title = "Observed vs. Predicted Firing Rates",
+    subtitle = "1500 ms after odor onset") +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom",
+    plot.title = element_text(size = 10),
+    axis.title = element_text(size = 9),
+    axis.text = element_text(size = 8))
+
+```
+
+## Single Neuron Coefficient Change
+
+The following code plots the GLM coefficients for odor, choice, and outcome across time bins to examine how the strength and direction of encoding change throughout the trial.
+
+```{r}
+
+# Define Function To Fit Full Encoding Model For A Specified Neuron And Time Bin
+fit_encoding <- function(neuron_data, time_bin) {
+
+  model_data <- neuron_data |>
+    mutate(spike_count = round(.data[[as.character(time_bin)]] * bin_width),
+      odor = factor(substr(condition, 1, 1)),
+      choice = factor(substr(condition, 3, 3)),
+      outcome = factor(if_else(odor == choice,
+                               "correct", "incorrect")))
+
+  model <- suppressWarnings(glm(spike_count ~ odor + choice + outcome,
+    family = poisson(link = "log"),
+    data = model_data))
+
+  return(model)
+}
+
+# Initialize List To Store Models
+encoding_models <- vector("list", length(bin_centers))
+
+# Fit Model At Each Time Bin
+for (i in seq_along(bin_centers)) {
+  encoding_models[[i]] <- fit_encoding(encoding_neuron, bin_centers[i])
+}
+
+# Extract Coefficients From Models
+encoding_coefficients <- t(sapply(encoding_models, function(model) {
+  if (model$converged) {
+    coef(model)
+  } else {
+    rep(NA_real_, 4)
+  }}))
+
+# Convert Extracted Coefficients Into Data Frame
+encoding_results <- as.data.frame(encoding_coefficients)
+encoding_results$time <- bin_centers
+
+# Reshape Coefficients Into Long Format For Plotting
+long_encoding_results <- encoding_results |>
+  pivot_longer(
+    cols = c(odor2, choice2, outcomeincorrect),
+    names_to = "predictor",
+    values_to = "coefficient"
+  )
+
+# Plot Coefficient Change Over Trial Time
+predictor_colors <- c(
+  "odor2" = "orange",
+  "choice2" = "steelblue",
+  "outcomeincorrect" = "seagreen")
+
+ggplot(long_encoding_results,
+       aes(x = time, y = coefficient, color = predictor)) +
+  geom_line() +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  scale_color_manual(values = predictor_colors) +
+  labs(
+    title = "Encoding Coefficients Over Time",
+    x = "Time Relative to Odor Onset (ms)",
+    y = "GLM Coefficient",
+    color = "Predictor")
+
+
+```
+
+
+## Population Level Encoding
+
+The following code extends the single-neuron encoding analysis to the entire neural population by fitting the full GLM model for each neuron across all time bins. P-values are extracted to examine the proportion of neurons significantly encoding odor, choice, and outcome throughout the trial.
+
+```{r message = FALSE}
+
+# Extract P-Values For Each Predictor At Each Time Bin
+encoding_pvalues <- t(sapply(encoding_models, function(model) {
+
+  if (model$converged) {
+    summary(model)$coefficients[
+      c("odor2", "choice2", "outcomeincorrect"),
+      "Pr(>|z|)"
+    ]
+  } else {
+    rep(NA_real_, 3)
+  }
+}))
+
+# Convert P-Value Matrix Into Data Frame
+pvalue_results <- as.data.frame(encoding_pvalues)
+pvalue_results$time <- bin_centers
+
+# Define Function To Extract P-Values From Encoding Model
+extract_pvalues <- function(model) {
+
+  predictors <- c("odor2", "choice2", "outcomeincorrect")
+
+  if (model$converged) {
+    return(summary(model)$coefficients[
+      predictors, "Pr(>|z|)"
+    ])
+  } else {
+    return(setNames(rep(NA_real_, 3), predictors))
+  }
+}
+
+# Split Binned Data By Neuron
+neuron_list <- split(binned_data, binned_data$neuron_id)
+
+# Initialize List To Store Results For Each Neuron
+population_results <- vector("list", length(neuron_list))
+
+
+# For Each Neuron Fit Encoding Model At Each Time Bin And Extract Predictor P-Values
+for (i in seq_along(neuron_list)) {
+
+  neuron_data <- neuron_list[[i]]
+
+  pvalues <- t(sapply(bin_centers, function(time_bin) {
+    model <- fit_encoding(neuron_data, time_bin)
+    extract_pvalues(model)
+  }))
+
+  results <- as.data.frame(pvalues)
+  results$time <- bin_centers
+  results$neuron_id <- names(neuron_list)[i]
+
+  population_results[[i]] <- results
+  
+  # Progress Tracker 
+  if (i %% 10 == 0) {
+    message("Completed neuron ", i)
+  }
+}
+
+# Combine Results Across All Neurons
+population_pvalues <- do.call(rbind, population_results)
+
+# Reshape Population P-Values Into Long Format
+long_population_pvalues <- population_pvalues |>
+  pivot_longer(
+    cols = c(odor2, choice2, outcomeincorrect),
+    names_to = "predictor",
+    values_to = "pvalue"
+  )
+
+# Calculate Percentage Of Neurons Significantly Encoding Each Predictor
+population_summary <- long_population_pvalues |>
+  group_by(time, predictor) |>
+  summarize(
+    n_valid = sum(!is.na(pvalue)),
+    percent_significant = mean(pvalue < 0.05, na.rm = TRUE) * 100,
+    .groups = "drop"
+  )
+
+# Plot Percentage Of Significantly Encoding Neurons Over Time
+ggplot(population_summary,
+       aes(x = time, y = percent_significant, color = predictor)) +
+  geom_line() +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_hline(yintercept = 5, linetype = "dotted") +
+  scale_color_manual(values = predictor_colors) +
+  labs(title = "Population Encoding Over Time",
+    x = "Time Relative to Odor Onset (ms)",
+    y = "Percentage of Neurons (p < 0.05)",
+    color = "Predictor")
+
+```
+
+
+# Representational Similarity Analysis (RSA)
+
+## Data Preparation
+
+The following code prepares the data for RSA by calculating the average firing rate of each neuron for each experimental condition and constructing a condition-by-neuron population activity matrix.
+
+```{r}
+
+# Select Neuron Identifiers And Experimental Condition Labels
+rsa_activity <- ofc_filtered |>
+  select(neuron_id, condition)
+
+# Calculate the Firing Rate For Each Trial
+rsa_activity$firing_rate <- rowSums(
+  ofc_filtered[, time_cols]
+) / (length(time_cols) / 1000)
+
+
+# Calculate Average Firing Rate Of Each Neuron For Each Condition 
+# And Reshape Data Into Matrix
+rsa_population <- rsa_activity |>
+  group_by(condition, neuron_id) |>
+  summarize(
+    firing_rate = mean(firing_rate),
+    .groups = "drop"
+  ) |>
+  pivot_wider(
+    names_from = neuron_id,
+    values_from = firing_rate
+  ) |>
+  arrange(condition)
+
+# Convert Population Activity Into Numeric Matrix
+population_matrix_clean <- as.matrix(
+  rsa_population[, -1]
+)
+
+# Assign Descriptive Condition Labels
+rownames(population_matrix_clean) <- c(
+  "Odor1_Choice1",
+  "Odor1_Choice2",
+  "Odor2_Choice1",
+  "Odor2_Choice2"
+)
+
+# Verify All Matrix Entries Are Finite
+stopifnot(all(is.finite(population_matrix_clean)))
+
+dim(population_matrix_clean)
+```
+
+## Empirical Representational Dissimilarity Matrix
+
+The following code constructs an empirical representational dissimilarity matrix (RDM) by calculating the correlation distance between the population activity patterns of each experimental condition.
+
+```{r}
+# Calculate Correlation Between Experimental Conditions 
+correlation_matrix <- cor(t(population_matrix_clean))
+
+# Convert Correlations Into Dissimilarities 
+empirical_RDM <- 1 - correlation_matrix
+
+# Display Representational Dissimilarity Matrix 
+round(empirical_RDM, 4)
+```
+
+## Theoretical Representational Models
+
+The following code constructs theoretical RDMs for odor, choice, and outcome.
+
+```{r}
+
+# Extract Conditions
+conditions <- rownames(population_matrix_clean)
+
+# Define Odor Choice Outcome Associated With Each Condition
+odor_labels <- c(1,1,2,2)
+choice_labels <- c(1,2,1,2)
+outcome_labels <- c(1,0,0,1) 
+
+# Initialize Theoretical RDMs For Each Option
+odor_RDM <- matrix(0, nrow = 4, ncol = 4)
+choice_RDM <- matrix(0, nrow = 4, ncol = 4)
+outcome_RDM <- matrix(0, nrow = 4, ncol = 4)
+
+# Calculate Pairwise Dissimilarities Between Experimental Conditions
+for(i in 1:4) { 
+  for(j in 1:4) { 
+    
+    odor_RDM[i, j] <- as.numeric(
+      odor_labels[i] != odor_labels[j]
+    )
+    
+    choice_RDM[i, j] <- as.numeric(
+      choice_labels[i] != choice_labels[j]
+    )
+    
+    outcome_RDM[i, j] <- as.numeric(
+       outcome_labels[i] != outcome_labels[j])
+
+    }
+}
+
+# Assign Condition Names To Rows And Columns Of Each RDM
+dimnames(odor_RDM) <- list(conditions, conditions)
+dimnames(choice_RDM) <- list(conditions, conditions)
+dimnames(outcome_RDM) <- list(conditions, conditions)
+
+odor_RDM
+choice_RDM
+outcome_RDM
+```
+
+## Time-averaged RSA
+
+The following code performs time-averaged RSA by calculating Spearman correlations between the empirical and theoretical RDMs.
+
+```{r}
+
+# Verify That Conditions Are Aligned Across All RDMs
+stopifnot(
+  identical(dimnames(empirical_RDM), dimnames(odor_RDM)),
+  identical(dimnames(empirical_RDM), dimnames(choice_RDM)),
+  identical(dimnames(empirical_RDM), dimnames(outcome_RDM)))
+
+# Compare Six Unique Distances Excluding Diagonal And Duplicates.
+empirical_vector <- empirical_RDM[upper.tri(empirical_RDM)]
+odor_vector <- odor_RDM[upper.tri(odor_RDM)]
+choice_vector <- choice_RDM[upper.tri(choice_RDM)]
+outcome_vector <- outcome_RDM[upper.tri(outcome_RDM)]
+
+# Calculate Spearman Correlations Between Empirical RDM And Theoretical Representational Model
+odor_similarity <- cor(empirical_vector,
+                       odor_vector,
+                       method = "spearman")
+choice_similarity <- cor(empirical_vector,
+                         choice_vector,
+                         method = "spearman")
+outcome_similarity <- cor(empirical_vector,
+                          outcome_vector,
+                          method = "spearman")
+
+# Combine RSA Similarity Values Into Data Frame
+rsa_results <- data.frame(Model = c("Odor Category", "Choice", "Correctness"), 
+  Similarity = c(odor_similarity, 
+    choice_similarity, 
+    outcome_similarity))
+
+rsa_results
+
+```
+
+```{r}
+
+# Plot RSA Similarity Values For Each Theoretical Model
+ggplot(rsa_results, aes(x = Model,y = Similarity,fill = Model)) +
+  geom_col(width = 0.6) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_text(aes(label = round(Similarity, 3),
+      vjust = ifelse(Similarity >= 0, -0.5, 1.5))) +
+  scale_fill_manual(values = c("Odor Category" = "orange",
+    "Choice" = "steelblue",
+    "Correctness" = "seagreen")) +
+  scale_y_continuous(limits = c(-1, 1)) +
+  labs(title = "Comparison of Representational Models",
+    x = "Theoretical Representational Model",
+    y = "Spearman Correlation") +
+  theme(legend.position = "none")
+
+```
+
+## Time-Resolved RSA
+
+The following code constructs 3-Dimensional population array containing the neural activity for each experimental condition, neuron, and time bin to conduct time-resolved RSA.
+
+```{r}
+
+# Determine Total Number Of Time Bins
+n_bins <- length(bin_centers)
+
+# Initialize Population Array
+population_array <- array(
+  NA_real_,
+  dim = c(4, ncol(population_matrix_clean), n_bins),
+  dimnames = list(
+    rownames(population_matrix_clean),
+    colnames(population_matrix_clean),
+    as.character(bin_centers)))
+
+# Extract Population Activity For Each Time Bin
+for (b in seq_len(n_bins)) {
+
+  time_matrix <- pca_data |>
+    filter(time_center == bin_centers[b]) |>
+    arrange(condition) |>
+    select(all_of(colnames(population_matrix_clean)))
+
+  population_array[, , b] <- as.matrix(time_matrix)
+}
+
+# Verify Population Array Only Contains Finite Values
+stopifnot(all(is.finite(population_array)))
+
+dim(population_array)
+
+```
+
+The following code constructs an empirical RDM at each time bin and calculates its Spearman correlation with each theoretical RDM to examine how the representation of odor, choice, and correctness changes over time.
+
+```{r}
+
+# Initialize Data Frame To Store RSA Results For Each Time Bin
+time_rsa_results <- data.frame(
+  Time = bin_centers,
+  Odor = NA_real_,
+  Choice = NA_real_,
+  Correctness = NA_real_)
+
+# Construct Empirical RDM For Each Time Bin And Calculate Its Spearman Correlation With Each Theoretical RDM
+for (b in seq_len(n_bins)) {
+
+  time_matrix <- population_array[, , b]
+  current_RDM <- 1 - cor(t(time_matrix))
+  empirical_vector <- current_RDM[upper.tri(current_RDM)]
+
+  time_rsa_results$Odor[b] <- cor(empirical_vector,
+                                  odor_vector,
+                                  method = "spearman")
+  time_rsa_results$Choice[b] <- cor(empirical_vector,
+                                    choice_vector,
+                                    method = "spearman")
+  time_rsa_results$Correctness[b] <- cor(empirical_vector,
+                                         outcome_vector,
+                                         method = "spearman")
+
+}
+
+# Verify All RSA Results Contain Finite Values
+stopifnot(all(is.finite(as.matrix(time_rsa_results))))
+head(time_rsa_results)
+```
+
+The following code plots the time-resolved RSA results to examine odor, choice, and correctness representations in OFC population activity relative to odor onset.
+
+```{r}
+
+# Reshape RSA Results Into Long Format For Plotting
+time_rsa_long <- time_rsa_results |>
+  pivot_longer(cols = c(Odor, Choice, Correctness),
+    names_to = "Model",
+    values_to = "Similarity")
+
+# Plot Representational Similarity Across Time For Each Model
+ggplot(time_rsa_long, aes(x = Time,y = Similarity, color = Model)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 0.5) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_hline(yintercept = 0, linetype = "dotted") +
+  scale_color_manual(values = c("Odor" = "orange",
+    "Choice" = "steelblue",
+    "Correctness" = "seagreen")) +
+  scale_y_continuous(limits = c(-1, 1)) +
+  scale_x_continuous( breaks = seq(-500, 2500, by = 500)) +
+  labs(title = "Temporal Dynamics of OFC Representations",
+    subtitle = paste("Time-resolved RSA across", ncol(population_matrix_clean),"OFC neurons"),
+    x = "Time Relative to Odor Onset (ms)",
+    y = "Representational Similarity (Spearman rho)",
+    color = "Representational Model") +
+  theme(legend.position = "bottom")
+```
+
+## Principal Component Analysis
+
+The following code prepares the neural activity matrix and principal component scores by standardizing neural activity using the original PCA parameters and ordering observations by time bin and experimental condition.
+
+```{r}
+
+# Determine Observation Order Based On Time And Condition
+pca_order <- order(pca_data$time_center,
+  pca_data$condition)
+
+# Extract Neurons Included In Original PCA
+pca_matrix <- pca_data |>
+  select(all_of(rownames(prin_comp$rotation))) |>
+  as.matrix()
+
+# Standardize Neural Activity Using Original PCA Parameters
+pca_matrix <- scale(pca_matrix,
+  center = prin_comp$center,
+  scale = prin_comp$scale)
+
+# Order Neural Activity and PCA Scores By Time and Condition
+pca_matrix <- pca_matrix[pca_order, , drop = FALSE]
+pca_scores <- prin_comp$x[pca_order, , drop = FALSE]
+
+n_neurons <- ncol(pca_matrix)
+dim(pca_matrix)
+dim(pca_scores)
+```
+
+## Task-specific representational preservation
+
+The following code performs time-resolved RSA using different numbers of principal components and the full standardized neural population to examine how dimensionality reduction affects the representation of odor, choice, and correctness.
+
+```{r}
+
+# Define the dimensionality levels to evaluate
+pc_levels <- c(2, 5, 7, 10, n_neurons)
+pca_time_results <- list()
+
+# Perform Time-Resolved RSA Along Different PC and Full Neural Population
+for (i in seq_along(pc_levels)) {
+
+  k <- pc_levels[i]
+
+  if (k == n_neurons) {
+
+    current_matrix <- pca_matrix
+
+  } else {
+
+    current_matrix <- pca_scores[, 1:k, drop = FALSE]
+
+  }
+
+  current_results <- data.frame(Time = bin_centers,
+    Odor = NA_real_,
+    Choice = NA_real_,
+    Correctness = NA_real_,
+    PCs = k)
+
+
+  # Construct Empirical RDM Using Euclidean Distance At Each Time Bin and Calculate Similarity To Each Theoretical RDM
+  for (b in seq_len(n_bins)) {
+
+
+    first_row <- (b - 1) * 4 + 1
+    last_row <- b * 4
+ 
+    time_matrix <- current_matrix[first_row:last_row, , drop = FALSE]
+
+    current_RDM <- as.matrix(dist(time_matrix))
+
+    current_vector <- current_RDM[upper.tri(current_RDM)]
+
+   
+    current_results$Odor[b] <- cor(current_vector,
+                                   odor_vector,
+                                   method = "spearman")
+    current_results$Choice[b] <- cor(current_vector,
+                                     choice_vector,
+                                     method = "spearman")
+    current_results$Correctness[b] <- cor(current_vector,
+                                          outcome_vector,
+                                          method = "spearman")
+
+  }
+
+  
+  pca_time_results[[i]] <- current_results
+
+}
+
+# Combine Results Across Dimensionality Levels And Check For Missing Values
+pca_time_rsa <- bind_rows(pca_time_results)
+colSums(is.na(pca_time_rsa))
+```
+
+The following code calculates Spearman correlations between the full-population and reduced-dimensionality RSA time courses to quantify how well each number of principal components preserves individual task-related representations.
+
+```{r}
+
+# Extract RSA Results For Full Neural Population
+full_rsa <- pca_time_rsa %>%
+  filter(PCs == n_neurons)
+
+
+# Initialize Data Frame To Store Representational Preservation Results
+model_preservation <- data.frame(PCs = c(2, 5, 7, 10),
+  Odor = NA_real_,
+  Choice = NA_real_,
+  Correctness = NA_real_)
+
+# Quantify Representational Preservation 
+for (i in 1:4) {
+
+  k <- model_preservation$PCs[i]
+  reduced_rsa <- pca_time_rsa %>%
+  filter(PCs == k)
+
+
+  model_preservation$Odor[i] <- cor(full_rsa$Odor,
+                                    reduced_rsa$Odor,
+                                    method = "spearman")
+  model_preservation$Choice[i] <- cor(full_rsa$Choice,
+                                      reduced_rsa$Choice,
+                                      method = "spearman")
+  model_preservation$Correctness[i] <- cor(full_rsa$Correctness,
+                                           reduced_rsa$Correctness,
+                                           method = "spearman")
+
+}
+
+model_preservation
+```
+
+The following code plots how temporal representations of odor, choice, and correctness are preserved as the number of retained principal components increases.
+
+```{r}
+# Convert Model Preservation Results Into Long Format
+model_preservation_long <- model_preservation %>%
+  pivot_longer(cols = c(Odor, Choice, Correctness),
+    names_to = "Model",
+    values_to = "Similarity")
+
+# Plot preservation of individual representations
+ggplot(model_preservation_long, aes(x = factor(PCs), y = Similarity, fill = Model)) +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = c("Odor" = "orange",
+    "Choice" = "steelblue",
+    "Correctness" = "seagreen")) +
+  geom_text(aes(label = round(Similarity, 3)),
+  position = position_dodge(width = 0.9),
+  vjust = ifelse(model_preservation_long$Similarity >= 0, -0.5, 1.5),
+  size = 3.5) +
+  scale_y_continuous(limits = c(-0.2, 1)) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(title = "Task-Specific Representational Preservation",
+    x = "Number of Principal Components",
+    y = "Temporal Preservation (Spearman rho)",
+    fill = "Representational Model") 
+```
